@@ -9,9 +9,12 @@ use Amp\Delayed;
 use Amp\Promise;
 use Generator;
 use Phpactor\AmpFsWatch\Exception\WatcherDied;
+use Phpactor\AmpFsWatch\ModifiedFile;
 use Phpactor\AmpFsWatch\Watcher;
 use Phpactor\AmpFsWatch\WatcherProcess;
 use Phpactor\Extension\LanguageServerIndexer\Event\IndexReset;
+use Phpactor\Extension\LanguageServerIndexer\Model\PendingFileChanges;
+use Phpactor\Indexer\Model\IndexJob;
 use Phpactor\Indexer\Model\MemoryUsage;
 use Phpactor\LanguageServer\Core\Handler\Handler;
 use Phpactor\LanguageServer\Core\Server\ClientApi;
@@ -19,8 +22,7 @@ use Phpactor\Indexer\Model\Indexer;
 use Phpactor\LanguageServer\Core\Service\ServiceProvider;
 use Phpactor\LanguageServer\WorkDoneProgress\ProgressNotifier;
 use Phpactor\LanguageServer\WorkDoneProgress\WorkDoneToken;
-use Phpactor\TextDocument\Exception\TextDocumentNotFound;
-use Phpactor\TextDocument\TextDocumentBuilder;
+use Phpactor\TextDocument\TextDocumentUri;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Log\LoggerInterface;
 use function Amp\asyncCall;
@@ -71,74 +73,25 @@ class IndexerHandler implements Handler, ServiceProvider
     public function indexer(CancellationToken $cancel): Promise
     {
         return call(function () use ($cancel) {
-            $job = $this->indexer->getJob();
-            $size = $job->size();
+            $pending = new PendingFileChanges();
+            $job = $this->indexer->getJob(cooperative: true, takePriority: $pending->take(...));
             $token = WorkDoneToken::generate();
 
             yield $this->progressNotifier->create($token);
-            $this->progressNotifier->begin($token, 'Indexing workspace', sprintf('%d PHP files', $size), 0);
-
-            $start = microtime(true);
-            $index = 0;
-            foreach ($job->generator() as $file) {
-                if (null === $file) {
-                    // Hand control back to the server while waiting for the job to finish
-                    yield new Delayed(0);
-
-                    continue;
-                }
-
-                $index++;
-
-                if ($index % 500 === 0) {
-                    $usage = MemoryUsage::create();
-                    $this->progressNotifier->report(
-                        $token,
-                        sprintf(
-                            '%s/%s (%s%%, %s)',
-                            $index,
-                            $size,
-                            number_format($index / $size * 100, 2),
-                            $usage->memoryUsageFormatted()
-                        ),
-                        (int)round($index / $size * 100)
-                    );
-                }
-
-                try {
-                    $cancel->throwIfRequested();
-                } catch (CancelledException) {
-                    break;
-                }
-
-                yield new Delayed(1);
+            if ($cancel->isRequested()) {
+                return;
             }
-
+            $this->progressNotifier->begin($token, 'Indexing workspace', sprintf('%d PHP files', $job->size()), 0);
+            /** @var WatcherProcess $process */
             $process = yield $this->watcher->watch();
-            $message = sprintf(
-                'Done indexing (%ss, %s), watching with %s',
-                number_format(microtime(true) - $start, 2),
-                MemoryUsage::create()->memoryUsageFormatted(),
-                $this->watcher->describe()
-            );
-            $this->progressNotifier->end($token, $message);
-
-            (function (?int $timeout) use ($cancel): void {
-                if ($timeout === null) {
-                    return;
-                }
-                asyncCall(function () use ($cancel, $timeout) {
-                    while (true) {
-                        if ($cancel->isRequested()) {
-                            break;
-                        }
-                        yield delay($timeout);
-                        yield $this->reindex(true);
-                    }
-                });
-            })($this->reindexTimeout);
-
-            return yield from $this->watch($process, $cancel);
+            try {
+                $cancel->throwIfRequested();
+            } catch (CancelledException) {
+                $process->stop();
+                $this->progressNotifier->end($token, 'Indexing cancelled');
+                return;
+            }
+            return yield from $this->watch($process, $cancel, $pending, $job, $token);
         });
     }
 
@@ -206,49 +159,126 @@ class IndexerHandler implements Handler, ServiceProvider
     /**
      * @return Generator<mixed>
      */
-    private function watch(WatcherProcess $process, CancellationToken $cancel): Generator
-    {
-        asyncCall(function () use ($process, $cancel) {
-            while (true) {
-                try {
+    private function watch(
+        WatcherProcess $process,
+        CancellationToken $cancel,
+        PendingFileChanges $pending,
+        IndexJob $job,
+        WorkDoneToken $token,
+    ): Generator {
+        $subscription = $cancel->subscribe(static function () use ($process, $pending): void {
+            $process->stop();
+            $pending->close();
+        });
+
+        asyncCall(function () use ($process, $cancel, $pending): Generator {
+            try {
+                while (true) {
                     $cancel->throwIfRequested();
-                } catch (CancelledException $cancelled) {
-                    $previous = $cancelled->getPrevious();
-                    if ($previous) {
-                        $this->logger->warning(sprintf('Watcher process cancelled: %s', $previous->getMessage()));
+                    /** @var ?ModifiedFile $file */
+                    $file = yield $process->wait();
+                    $cancel->throwIfRequested();
+                    if ($file === null) {
+                        return;
                     }
-                    $this->logger->info('Watcher process cancelled');
-                    $process->stop();
-                    return;
+                    $path = $file->path();
+                    $this->indexer->invalidate(TextDocumentUri::fromString($path));
+                    $pending->add($path);
                 }
-                yield new Delayed(100);
+            } catch (CancelledException) {
+                return;
+            } catch (WatcherDied $watcherDied) {
+                $pending->close($watcherDied);
+            } finally {
+                $pending->close();
             }
         });
-        try {
-            while (null !== $file = yield $process->wait()) {
-                try {
-                    $cancel->throwIfRequested();
-                } catch (CancelledException) {
-                    $process->stop();
-                    break;
-                }
 
-                try {
-                    $this->logger->debug(sprintf('Indexing %s', $file->path()));
-                    $this->indexer->index(TextDocumentBuilder::fromUri($file->path())->build());
-                } catch (TextDocumentNotFound) {
-                    $this->logger->warning(sprintf(
-                        'Trired to index non-existing file "%s"',
-                        $file->path()
-                    ));
-                    continue;
-                }
-                $this->logger->debug(sprintf('Indexed file: %s', $file->path()));
-                yield new Delayed(0);
+        try {
+            try {
+                yield from $this->buildIndex($job, $cancel, $token);
+            } catch (CancelledException $cancelled) {
+                $this->progressNotifier->end($token, 'Indexing cancelled');
+                throw $cancelled;
             }
-        } catch (WatcherDied $watcherDied) {
-            $this->clientApi->window()->showMessage()->error(sprintf('File watcher died: %s', $watcherDied->getMessage()));
-            $this->logger->error($watcherDied->getMessage());
+            $this->scheduleReindex($cancel);
+
+            while (true) {
+                yield $pending->wait();
+                $cancel->throwIfRequested();
+                if ($pending->isDrained()) {
+                    if (null !== $error = $pending->error()) {
+                        $this->clientApi->window()->showMessage()->error(sprintf('File watcher died: %s', $error->getMessage()));
+                        $this->logger->error($error->getMessage());
+                    }
+                    return;
+                }
+                // Give a burst of changes (for example a checkout) time to accumulate.
+                yield new Delayed(20);
+                $cancel->throwIfRequested();
+
+                $job = $this->indexer->getChangedFilesJob($pending->take(), $pending->take(...));
+                foreach ($job->generator() as $file) {
+                    yield new Delayed($file === null ? 1 : 0);
+                    $cancel->throwIfRequested();
+                }
+            }
+        } catch (CancelledException) {
+            return;
+        } finally {
+            $cancel->unsubscribe($subscription);
+            if (!$cancel->isRequested()) {
+                $process->stop();
+            }
         }
+    }
+
+    /** @return Generator<mixed> */
+    private function buildIndex(IndexJob $job, CancellationToken $cancel, WorkDoneToken $token): Generator
+    {
+        $start = microtime(true);
+        $size = $job->size();
+        $index = 0;
+        $cancel->throwIfRequested();
+        foreach ($job->generator() as $file) {
+            if ($file !== null && ++$index % 500 === 0) {
+                $this->progressNotifier->report(
+                    $token,
+                    sprintf(
+                        '%s/%s (%s%%, %s)',
+                        $index,
+                        $size,
+                        number_format($index / $size * 100, 2),
+                        MemoryUsage::create()->memoryUsageFormatted(),
+                    ),
+                    (int)round($index / $size * 100)
+                );
+            }
+
+            yield new Delayed($file === null ? 1 : 0);
+            $cancel->throwIfRequested();
+        }
+
+        $this->progressNotifier->end($token, sprintf(
+            'Done indexing (%ss, %s), watching with %s',
+            number_format(microtime(true) - $start, 2),
+            MemoryUsage::create()->memoryUsageFormatted(),
+            $this->watcher->describe()
+        ));
+    }
+
+    private function scheduleReindex(CancellationToken $cancel): void
+    {
+        $timeout = $this->reindexTimeout;
+        if ($timeout === null) {
+            return;
+        }
+
+        asyncCall(function () use ($cancel, $timeout) {
+            yield delay($timeout);
+            if (!$cancel->isRequested()) {
+                yield $this->reindex(true);
+            }
+        });
     }
 }

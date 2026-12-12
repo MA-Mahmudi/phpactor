@@ -33,6 +33,8 @@ class FileRepositoryTest extends IntegrationTestCase
     public function testResetRemovesTheIndex(): void
     {
         $repo = $this->createFileRepository();
+        $pending = ClassRecord::fromName('Pending');
+        $repo->put($pending);
         $this->workspace()->put('index/something.cache', 'foo');
         $this->workspace()->put('index/something/else/some.cache', 'bar');
 
@@ -40,7 +42,9 @@ class FileRepositoryTest extends IntegrationTestCase
         self::assertFileExists($this->workspace()->path('index/something/else/some.cache'));
 
         $repo->reset();
+        $repo->flush();
 
+        self::assertNull($repo->get($pending));
         self::assertFileDoesNotExist($this->workspace()->path('index/something.cache'));
         self::assertFileDoesNotExist($this->workspace()->path('index/something/else/some.cache'));
     }

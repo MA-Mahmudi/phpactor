@@ -118,6 +118,8 @@ class FileRepository
     public function reset(): void
     {
         Filesystem::removeDir($this->path);
+        $this->buffer = [];
+        $this->counter = 0;
         $this->putTimestamp(0);
     }
 

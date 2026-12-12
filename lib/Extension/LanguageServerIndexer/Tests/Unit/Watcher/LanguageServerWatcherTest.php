@@ -12,6 +12,7 @@ use Phpactor\LanguageServerProtocol\FileChangeType;
 use Phpactor\LanguageServerProtocol\FileEvent;
 use Phpactor\LanguageServerProtocol\WorkspaceClientCapabilities;
 use Phpactor\LanguageServer\LanguageServerTesterBuilder;
+use Phpactor\LanguageServer\Event\FilesChanged;
 use function Amp\Promise\wait;
 
 class LanguageServerWatcherTest extends TestCase
@@ -76,5 +77,18 @@ class LanguageServerWatcherTest extends TestCase
         self::assertInstanceOf(ModifiedFile::class, $event);
         $event = wait($watcher->wait());
         self::assertInstanceOf(ModifiedFile::class, $event);
+    }
+
+    public function testStopReleasesThePendingWaitBeforeRestart(): void
+    {
+        $watcher = new LanguageServerWatcher(new ClientCapabilities());
+        $pending = $watcher->wait();
+        $watcher->stop();
+        self::assertNull(wait($pending));
+
+        $watcher->enqueue(new FilesChanged(new FileEvent('file:///changed.php', FileChangeType::CHANGED)));
+        $event = wait($watcher->wait());
+        self::assertInstanceOf(ModifiedFile::class, $event);
+        self::assertSame('/changed.php', $event->path());
     }
 }

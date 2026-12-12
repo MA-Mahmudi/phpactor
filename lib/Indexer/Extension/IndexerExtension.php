@@ -10,7 +10,6 @@ use Phpactor\AmpFsWatch\Watcher\Find\FindWatcher;
 use Phpactor\AmpFsWatch\Watcher\FsWatch\FsWatchWatcher;
 use Phpactor\AmpFsWatch\Watcher\Inotify\InotifyWatcher;
 use Phpactor\AmpFsWatch\Watcher\Null\NullWatcher;
-use Phpactor\AmpFsWatch\Watcher\PatternMatching\PatternMatchingWatcher;
 use Phpactor\AmpFsWatch\Watcher\PhpPollWatcher\PhpPollWatcher;
 use Phpactor\AmpFsWatch\Watcher\Watchman\WatchmanWatcher;
 use Phpactor\Container\Container;
@@ -23,6 +22,7 @@ use Phpactor\Extension\Rpc\RpcExtension;
 use Phpactor\Extension\WorseReflection\WorseReflectionExtension;
 use Phpactor\Extension\FilePathResolver\FilePathResolverExtension;
 use Phpactor\FilePathResolver\PathResolver;
+use Phpactor\Indexer\Adapter\Filesystem\PatternMatchingWatcher;
 use Phpactor\Indexer\Adapter\Php\PhpIndexerLister;
 use Phpactor\Indexer\Adapter\ReferenceFinder\IndexedNameSearcher;
 use Phpactor\Indexer\Adapter\ReferenceFinder\Util\ContainerTypeResolver;
@@ -404,11 +404,12 @@ class IndexerExtension implements Extension
                 return new NullWatcher();
             }
 
-            return new PatternMatchingWatcher(
-                new FallbackWatcher($watchers, $this->logger($container)),
-                $container->get(self::SERVICE_INDEXER_INCLUDE_PATTERNS),
-                $container->get(self::SERVICE_INDEXER_EXCLUDE_PATTERNS)
-            );
+            /** @var list<string> $includes */
+            $includes = $container->get(self::SERVICE_INDEXER_INCLUDE_PATTERNS);
+            /** @var list<string> $excludes */
+            $excludes = $container->get(self::SERVICE_INDEXER_EXCLUDE_PATTERNS);
+
+            return new PatternMatchingWatcher(new FallbackWatcher($watchers, $this->logger($container)), $includes, $excludes);
         });
         $container->register(WatcherConfig::class, function (Container $container) {
             $resolver = $container->get(FilePathResolverExtension::SERVICE_FILE_PATH_RESOLVER);

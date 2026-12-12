@@ -2,6 +2,7 @@
 
 namespace Phpactor\Indexer\Model\IndexJob;
 
+use Closure;
 use Generator;
 use Phpactor\Indexer\Adapter\Parallel\Worker;
 use Phpactor\Indexer\Model\FileList;
@@ -14,9 +15,11 @@ use Phpactor\Indexer\Model\Record\FileRecord;
 use Phpactor\Indexer\Model\Record\HasFileReferences;
 use Phpactor\Indexer\Model\RecordFactory;
 use Phpactor\Indexer\Model\RecordMerger;
+use Phpactor\TextDocument\TextDocumentUri;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 use SplFileInfo;
+use SplQueue;
 use Throwable;
 
 final class ParallelIndexJob implements IndexJob
@@ -31,6 +34,8 @@ final class ParallelIndexJob implements IndexJob
 
     /**
      * @param list<string> $command command used to spawn a worker
+     * @param ?Closure(string, ?int=): bool $accept
+     * @param ?Closure(): array{list<string>, int} $takePriority
      */
     public function __construct(
         private Index $index,
@@ -43,50 +48,75 @@ final class ParallelIndexJob implements IndexJob
         private int $workerCount,
         private int $chunkSize,
         private LoggerInterface $logger,
+        private ?Closure $accept = null,
+        private ?Closure $takePriority = null,
     ) {
         $this->reader = new DocumentReader($maxFileSizeToIndex);
     }
 
     public function generator(): Generator
     {
-        $queue = array_chunk($this->paths(), max(1, $this->chunkSize));
-        $workers = $this->startWorkers();
+        $chunks = array_chunk($this->paths(), max(1, $this->chunkSize));
+        $workers = $this->startWorkers(min($this->workerCount, count($chunks)));
 
         if ([] === $workers) {
-            yield from $this->indexLocally(array_merge(...$queue));
+            yield from $this->indexLocally(array_merge(...$chunks));
             $this->index->done();
 
             return;
         }
 
+        /** @var SplQueue<array{list<string>, ?int}> $queue */
+        $queue = new SplQueue();
+        foreach ($chunks as $paths) {
+            $queue->enqueue([$paths, null]);
+        }
+        unset($chunks);
+        /** @var SplQueue<array{list<string>, ?int}> $priority */
+        $priority = new SplQueue();
+        $revisions = [];
+
         try {
             while (true) {
                 $busy = false;
-
+                $progress = false;
                 foreach ($workers as $key => $worker) {
-                    if ($worker->isIdle() && [] !== $queue) {
-                        $worker->assign((array) array_shift($queue));
+                    $running = $worker->isRunning();
+
+                    if ($running && $worker->isIdle()) {
+                        if ($priority->isEmpty() && $this->takePriority !== null) {
+                            [$paths, $revision] = ($this->takePriority)();
+                            foreach (array_chunk($paths, max(1, $this->chunkSize)) as $paths) {
+                                $priority->enqueue([$paths, $revision]);
+                            }
+                        }
+
+                        if (!$priority->isEmpty() || !$queue->isEmpty()) {
+                            [$paths, $revisions[$key]] = ($priority->isEmpty() ? $queue : $priority)->dequeue();
+                            $worker->assign($paths);
+                        }
                     }
 
-                    // Update the process status right before draining the pipe
-                    $running = $worker->isRunning();
-                    $worker->poll();
+                    $revision = $revisions[$key] ?? null;
+                    foreach ($worker->poll() as [$path, $payload]) {
+                        $progress = true;
+                        if ($payload !== '' && ($this->accept === null || ($this->accept)($path, $revision))) {
+                            $this->mergeRecords($path, $payload);
+                        }
+                        yield $revision === null ? $path : null;
+                    }
                     $this->logWorkerErrors($worker);
 
-                    foreach ($worker->takeResults() as $payload) {
-                        $this->mergeRecords($payload);
-                    }
-
-                    yield from $worker->takeCompleted();
-
-                    if (false === $running && false === $worker->isIdle()) {
-                        unset($workers[$key]);
+                    if (false === $running) {
+                        unset($workers[$key], $revisions[$key]);
                         $abandoned = $worker->takeAbandonedChunk();
                         $this->logger->warning(sprintf(
-                            'Index worker exited unexpectedly, indexing its %d remaining files in this process',
+                            'Index worker exited unexpectedly, requeuing its %d remaining files',
                             count($abandoned),
                         ));
-                        yield from $this->indexLocally($abandoned);
+                        if ([] !== $abandoned) {
+                            ($revision === null ? $queue : $priority)->unshift([$abandoned, $revision]);
+                        }
 
                         continue;
                     }
@@ -95,19 +125,24 @@ final class ParallelIndexJob implements IndexJob
                 }
 
                 if ([] === $workers) {
-                    yield from $this->indexLocally(array_merge(...$queue));
+                    while (!$priority->isEmpty() || !$queue->isEmpty()) {
+                        [$paths, $revision] = ($priority->isEmpty() ? $queue : $priority)->dequeue();
+                        yield from $this->indexLocally($paths, $revision);
+                    }
 
                     break;
                 }
 
-                if (false === $busy && [] === $queue) {
+                if (!$busy && $queue->isEmpty() && $priority->isEmpty()) {
                     break;
                 }
 
-                usleep(self::IDLE_POLL_MICROSECONDS);
-
-                // No work to do, hand control back to the caller
-                yield null;
+                if (!$progress) {
+                    if ($this->accept === null) {
+                        usleep(self::IDLE_POLL_MICROSECONDS);
+                    }
+                    yield null;
+                }
             }
         } finally {
             foreach ($workers as $worker) {
@@ -141,11 +176,11 @@ final class ParallelIndexJob implements IndexJob
     /**
      * @return list<Worker>
      */
-    private function startWorkers(): array
+    private function startWorkers(int $count): array
     {
         $workers = [];
 
-        for ($index = 0; $index < $this->workerCount; $index++) {
+        for ($index = 0; $index < $count; $index++) {
             $worker = new Worker($this->command, $this->cwd);
 
             try {
@@ -185,22 +220,26 @@ final class ParallelIndexJob implements IndexJob
 
     /**
      * @param list<string> $paths
-     * @return Generator<string>
+     * @return Generator<string|null>
      */
-    private function indexLocally(array $paths): Generator
+    private function indexLocally(array $paths, ?int $revision = null): Generator
     {
         foreach ($paths as $path) {
+            if ($this->accept !== null && !($this->accept)($path, $revision)) {
+                yield $revision === null ? $path : null;
+                continue;
+            }
             $document = $this->reader->read(new SplFileInfo($path));
 
             if (null !== $document) {
                 $this->builder->index($document);
             }
 
-            yield $path;
+            yield $revision === null ? $path : null;
         }
     }
 
-    private function mergeRecords(string $payload): void
+    private function mergeRecords(string $path, string $payload): void
     {
         $records = unserialize($payload);
 
@@ -210,14 +249,14 @@ final class ParallelIndexJob implements IndexJob
             return;
         }
 
-        // Rebuild the replacement for what we are retracting.
+        // Even a file with no new references must retract its previous ones.
+        $fileRecord = FileRecord::fromPath((string) TextDocumentUri::fromString($path));
+        if ($this->index->has($fileRecord)) {
+            $this->removeStaleReferences($fileRecord);
+            $this->index->write($fileRecord);
+        }
+
         foreach ($records as $record) {
-            if ($record instanceof FileRecord) {
-                $this->removeStaleReferences($record);
-
-                continue;
-            }
-
             if ($record instanceof ClassRecord && null !== $record->filePath()) {
                 $this->removeStaleImplementations($record);
             }

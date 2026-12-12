@@ -10,6 +10,7 @@ use Phpactor\Indexer\Model\IndexJob\SerialIndexJob;
 use Phpactor\Indexer\Model\Record;
 use Phpactor\Indexer\Model\RecordSerializer\PhpSerializer;
 use Phpactor\Indexer\Tests\IntegrationTestCase;
+use Phpactor\TextDocument\TextDocumentBuilder;
 use ReflectionObject;
 
 class ParallelIndexJobTest extends IntegrationTestCase
@@ -36,13 +37,64 @@ class ParallelIndexJobTest extends IntegrationTestCase
         self::assertEquals($this->records('serial'), $this->records('parallel'));
     }
 
-    private function indexer(int $workers, string $indexPath, int $minimumFiles = 1): Indexer
+    public function testSkipsSupersededAndDeletedFilesInAnIncrementalBatch(): void
+    {
+        $indexer = $this->indexer(4, 'parallel', 1000);
+        $updated = $this->workspace()->path('project/src/Klass0.php');
+        $deleted = $this->workspace()->path('project/src/Klass1.php');
+        $unchanged = $this->workspace()->path('project/src/Klass2.php');
+        $job = $indexer->getChangedFilesJob([$updated, $deleted, $unchanged]);
+        self::assertInstanceOf(ParallelIndexJob::class, $job);
+
+        $indexer->index(TextDocumentBuilder::create('<?php namespace Acme; class NewVersion {}')->uri($updated)->build());
+        unlink($deleted);
+        $job->run();
+
+        $records = $this->records('parallel');
+        self::assertArrayHasKey('class|Acme\\NewVersion', $records);
+        self::assertArrayNotHasKey('class|Acme\\Klass0', $records);
+        self::assertArrayNotHasKey('class|Acme\\Klass1', $records);
+        self::assertArrayHasKey('class|Acme\\Klass2', $records);
+    }
+
+    public function testPublishesChangesSubmittedToAnActiveJob(): void
+    {
+        $indexer = $this->indexer(4, 'parallel');
+        $pending = [];
+        $job = $indexer->getJob(cooperative: true, takePriority: static function () use (&$pending): array {
+            $paths = $pending;
+            $pending = [];
+
+            return $paths;
+        });
+
+        $results = $job->generator();
+        $results->rewind();
+        $this->workspace()->put('project/src/JustAdded.php', '<?php namespace Acme; class JustAdded {}');
+        $pending[] = $this->workspace()->path('project/src/JustAdded.php');
+        while ($results->valid()) {
+            $results->next();
+        }
+
+        self::assertArrayHasKey('class|Acme\\JustAdded', $this->records('parallel'));
+    }
+
+    public function testFallsBackToIndexingRemainingFilesWhenWorkersExit(): void
+    {
+        $this->indexer(1, 'serial')->getJob()->run();
+        $this->indexer(4, 'parallel', command: [PHP_BINARY, '-r', 'exit(1);'])->getJob()->run();
+
+        self::assertEquals($this->records('serial'), $this->records('parallel'));
+    }
+
+    /** @param ?list<string> $command */
+    private function indexer(int $workers, string $indexPath, int $minimumFiles = 1, ?array $command = null): Indexer
     {
         return IndexAgentBuilder::create(
             $this->workspace()->path($indexPath),
             $this->workspace()->path('project'),
         )
-            ->setWorkerCommand([PHP_BINARY, __DIR__ . '/../../bin/console', 'index:worker'])
+            ->setWorkerCommand($command ?? [PHP_BINARY, __DIR__ . '/../../bin/console', 'index:worker'])
             ->setParallelWorkers($workers)
             ->setParallelMinimumFiles($minimumFiles)
             ->buildTestAgent()
