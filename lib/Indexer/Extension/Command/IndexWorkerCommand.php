@@ -49,29 +49,29 @@ class IndexWorkerCommand extends Command
         $this->stdout = $this->open('php://stdout', 'w');
 
         $reader = new DocumentReader($this->maxFileSizeToIndex);
+        $index = new WorkerIndex();
+        $builder = $this->agentBuilder->buildIndexBuilder($index);
 
         while (null !== $job = $this->readFrame()) {
-            $index = new WorkerIndex();
-            $builder = $this->agentBuilder->buildIndexBuilder($index);
-
             foreach (explode(Protocol::PATH_SEPARATOR, $job) as $path) {
                 if ('' === $path) {
                     continue;
                 }
 
+                $index->reset();
                 $document = $reader->read(new SplFileInfo($path));
 
                 if (null === $document) {
+                    $this->write(Protocol::encode(Protocol::FRAME_RECORDS, ''));
                     continue;
                 }
 
                 $builder->index($document);
+                $this->write(Protocol::encode(
+                    Protocol::FRAME_RECORDS,
+                    serialize($index->records())
+                ));
             }
-
-            $this->write(Protocol::encode(
-                Protocol::FRAME_RECORDS,
-                serialize($index->records())
-            ));
         }
 
         return 0;

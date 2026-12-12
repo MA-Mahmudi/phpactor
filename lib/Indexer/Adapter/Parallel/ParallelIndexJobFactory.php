@@ -2,6 +2,7 @@
 
 namespace Phpactor\Indexer\Adapter\Parallel;
 
+use Closure;
 use Phpactor\Indexer\Model\FileList;
 use Phpactor\Indexer\Model\Index;
 use Phpactor\Indexer\Model\IndexBuilder;
@@ -37,12 +38,21 @@ final class ParallelIndexJobFactory
     /**
      * Spawning a pool is only worth it for a substantial batch of files.
      */
-    public function supports(FileList $fileList): bool
+    public function supports(FileList $fileList, bool $incremental = false): bool
     {
-        return $this->workerCount > 1 && $fileList->count() >= $this->minimumFiles;
+        return $this->workerCount > 1 && $fileList->count() >= ($incremental ? 2 : $this->minimumFiles);
     }
 
-    public function create(FileList $fileList): ParallelIndexJob
+    /**
+     * @param ?Closure(string, ?int=): bool $accept
+     * @param ?Closure(): array{list<string>, int} $takePriority
+     */
+    public function create(
+        FileList $fileList,
+        ?Closure $accept = null,
+        bool $incremental = false,
+        ?Closure $takePriority = null,
+    ): ParallelIndexJob
     {
         return new ParallelIndexJob(
             $this->index,
@@ -53,15 +63,17 @@ final class ParallelIndexJobFactory
             $this->command,
             $this->cwd,
             $this->workerCount,
-            $this->chunkSize($fileList->count()),
+            $this->chunkSize($fileList->count(), $incremental, $takePriority !== null),
             $this->logger,
+            $accept,
+            $takePriority,
         );
     }
 
-    private function chunkSize(int $fileCount): int
+    private function chunkSize(int $fileCount, bool $incremental, bool $hasPriority): int
     {
-        return max(self::MIN_CHUNK_SIZE, min(
-            self::MAX_CHUNK_SIZE,
+        return max($incremental ? 1 : self::MIN_CHUNK_SIZE, min(
+            $hasPriority ? 16 : self::MAX_CHUNK_SIZE,
             (int) ceil($fileCount / ($this->workerCount * self::CHUNKS_PER_WORKER))
         ));
     }

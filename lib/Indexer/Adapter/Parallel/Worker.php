@@ -2,12 +2,12 @@
 
 namespace Phpactor\Indexer\Adapter\Parallel;
 
+use Generator;
 use Symfony\Component\Process\InputStream;
 use Symfony\Component\Process\Process;
 
 /**
- * A worker holds at most one chunk at a time and reports nothing until the
- * whole chunk is done.
+ * A worker holds one chunk at a time and reports each file in assignment order.
  */
 final class Worker
 {
@@ -21,16 +21,6 @@ final class Worker
      * @var list<string>
      */
     private array $chunk = [];
-
-    /**
-     * @var list<string>
-     */
-    private array $completed = [];
-
-    /**
-     * @var list<string>
-     */
-    private array $results = [];
 
     /**
      * @param list<string> $command
@@ -72,8 +62,10 @@ final class Worker
 
     /**
      * Read whatever the worker has written to us since the last call.
+     *
+     * @return Generator<array{string, string}> path and serialized records
      */
-    public function poll(): void
+    public function poll(): Generator
     {
         $this->buffer .= $this->process->getIncrementalOutput();
 
@@ -82,46 +74,17 @@ final class Worker
         $this->process->clearOutput();
 
         foreach (Protocol::decode($this->buffer) as [$type, $payload]) {
-            if (Protocol::FRAME_RECORDS !== $type) {
+            if (Protocol::FRAME_RECORDS !== $type || [] === $this->chunk) {
                 continue;
             }
 
-            $this->results[] = $payload;
-            $this->completed = array_merge($this->completed, $this->chunk);
-            $this->chunk = [];
+            yield [array_shift($this->chunk), $payload];
         }
     }
 
     /**
-     * Paths the worker has finished with since the last call.
-     *
-     * @return list<string>
-     */
-    public function takeCompleted(): array
-    {
-        $completed = $this->completed;
-        $this->completed = [];
-
-        return $completed;
-    }
-
-    /**
-     * Serialized record payloads the worker has produced since the last call.
-     *
-     * @return list<string>
-     */
-    public function takeResults(): array
-    {
-        $results = $this->results;
-        $this->results = [];
-
-        return $results;
-    }
-
-    /**
      * The chunk a worker was working on when it died, so that the caller can
-     * index it some other way. Nothing has been reported for it, so all of it
-     * still needs doing.
+     * index the remaining files some other way.
      *
      * @return list<string>
      */
@@ -144,6 +107,6 @@ final class Worker
     public function stop(): void
     {
         $this->input->close();
-        $this->process->stop(2);
+        $this->process->stop(0);
     }
 }

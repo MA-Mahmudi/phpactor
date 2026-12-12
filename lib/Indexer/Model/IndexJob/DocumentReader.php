@@ -17,20 +17,23 @@ final class DocumentReader
 
     public function read(SplFileInfo $fileInfo): ?TextDocument
     {
+        $path = $fileInfo->getPathname();
+        clearstatcache(true, $path);
         if ($fileInfo->isLink()) {
             return null;
         }
 
-        if (($fileInfo->getSize() ?: 0) >= $this->maxFileSizeToIndex) {
+        $size = @filesize($path);
+        if (false === $size || (null !== $this->maxFileSizeToIndex && $size >= $this->maxFileSizeToIndex)) {
             return null;
         }
 
-        $contents = @file_get_contents($fileInfo->getPathname());
+        $contents = @file_get_contents($path);
 
         if (false === $contents) {
             return null;
         }
 
-        return TextDocumentBuilder::create($contents)->uri($fileInfo->getPathname())->build();
+        return TextDocumentBuilder::create($contents)->uri($path)->build();
     }
 }

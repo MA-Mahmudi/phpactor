@@ -13,25 +13,24 @@ use Phpactor\LanguageServerProtocol\FileEvent;
 use Phpactor\LanguageServer\Event\FilesChanged;
 use Phpactor\TextDocument\TextDocumentUri;
 use Psr\EventDispatcher\ListenerProviderInterface;
+use SplQueue;
 use function Amp\call;
 
 class LanguageServerWatcher implements Watcher, WatcherProcess, ListenerProviderInterface
 {
     /**
-     * @var Deferred<FilesChanged>
+     * @var ?Deferred<bool>
      */
-    private Deferred $deferred;
+    private ?Deferred $deferred = null;
 
     /**
-     * @var FileEvent[]
+     * @var SplQueue<FileEvent>
      */
-    private array $queue = [];
-
-    private bool $running = false;
+    private SplQueue $queue;
 
     public function __construct(private ?ClientCapabilities $clientCapabilities)
     {
-        $this->deferred = new Deferred();
+        $this->queue = new SplQueue();
     }
 
 
@@ -71,43 +70,40 @@ class LanguageServerWatcher implements Watcher, WatcherProcess, ListenerProvider
     public function enqueue(FilesChanged $filesChanged): void
     {
         foreach ($filesChanged->events() as $changedFile) {
-            $this->queue[] = $changedFile;
+            $this->queue->enqueue($changedFile);
         }
 
-        if (!$this->running) {
-            $this->running = true;
-            $this->deferred->resolve();
-        }
+        $this->wake(true);
     }
 
     public function stop(): void
     {
+        $this->wake(false);
     }
 
 
     public function wait(): Promise
     {
         return call(function () {
-            while (true) {
-                yield $this->deferred->promise();
-                $this->running = false;
+            while ($this->queue->isEmpty()) {
                 $this->deferred = new Deferred();
-                $event = array_shift($this->queue);
-                if ($event === null) {
-                    continue;
+                if (false === yield $this->deferred->promise()) {
+                    return null;
                 }
-                break;
             }
 
-            assert($event instanceof FileEvent);
-
-            if ($this->queue) {
-                $this->deferred->resolve();
-            }
+            $event = $this->queue->dequeue();
 
             return ModifiedFileBuilder::fromPath(
                 TextDocumentUri::fromString($event->uri)->path(),
             )->asFile()->build();
         });
+    }
+
+    private function wake(bool $continue): void
+    {
+        $waiting = $this->deferred;
+        $this->deferred = null;
+        $waiting?->resolve($continue);
     }
 }
